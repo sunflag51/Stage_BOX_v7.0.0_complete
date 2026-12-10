@@ -3,7 +3,7 @@ import pandas as pd
 from engine import analyze
 
 
-def scan(base,data,benchmark,windows,min_rr,sessions,strict,liquidity,range_only=True):
+def scan(base,data,benchmark,windows,min_rr,sessions,strict,liquidity):
     rows=[]; details={}; notes=[]
     market=data[benchmark]
     for rec in base.itertuples(index=False):
@@ -12,7 +12,7 @@ def scan(base,data,benchmark,windows,min_rr,sessions,strict,liquidity,range_only
             notes.append(dict(ticker=t,name=rec.name,sector=rec.sector,区分='価格未取得',理由='取得診断を参照')); continue
         d=data[t]
         try:
-            a,allb=analyze(d,market,sector,windows,min_rr,sessions,strict,range_only=range_only)
+            a,allb=analyze(d,market,sector,windows,min_rr,sessions,strict)
             turnover=float((d.Close*d.Volume).tail(20).mean())
             complete=bool(sector is not None and pd.notna(a['sector_rs20']) and pd.notna(a['rs20']) and pd.notna(a['rs63']))
             liquid=turnover>=liquidity
@@ -31,6 +31,6 @@ def scan(base,data,benchmark,windows,min_rr,sessions,strict,liquidity,range_only
             notes.append(dict(ticker=t,name=rec.name,sector=rec.sector,区分='形状計算不可',理由=f'{type(e).__name__}: {e}'))
     table=pd.DataFrame(rows)
     if not table.empty:
-        table=table.sort_values(['eligible','signal','timing_priority','strength_ok','valid','score'],ascending=False).reset_index(drop=True)
+        table=table.sort_values(['eligible','signal','valid','score'],ascending=False).reset_index(drop=True)
         ranks=table.eligible.cumsum().where(table.eligible).astype('Int64'); table.insert(0,'rank',ranks)
     return table,details,pd.DataFrame(notes,columns=['ticker','name','sector','区分','理由'])

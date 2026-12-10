@@ -1,6 +1,6 @@
 import unittest
 import pandas as pd
-from price_data import acquire, validate
+from price_data import acquire, validate, failure_guidance
 
 class MockYF:
     def __init__(self,d,fail_all=False): self.d=d; self.fail_all=fail_all; self.calls=[]
@@ -47,5 +47,26 @@ class PriceTests(unittest.TestCase):
                 return T()
         data,fail,log=acquire(Limit(self.d),'1306.T',[],[],self.start,self.end,self.expected,self.sessions)
         self.assertFalse(data); self.assertEqual(len(log),1)
+
+    def test_missing_sklearn_and_stale(self):
+        parent=self
+        class Missing(MockYF):
+            def Ticker(self,t):
+                class T:
+                    def history(self,**kw):
+                        if kw['repair']: raise ModuleNotFoundError("No module named 'sklearn'")
+                        return parent.d.iloc[:-1]
+                return T()
+            def download(self,*a,**kw): return parent.d.iloc[:-1]
+        data,fail,log=acquire(Missing(self.d),'1306.T',[],[],self.start,self.end,self.expected,self.sessions)
+        self.assertFalse(data)
+        self.assertEqual(failure_guidance(log,'1306.T',self.expected,self.sessions),{'sklearn_missing':True,'last_observed':self.sessions[-2].date().isoformat()})
+    def test_guidance_no_invented_date(self):
+        log=[dict(ticker='OTHER',結果='失敗',詳細='ModuleNotFoundError: sklearn')]
+        self.assertEqual(failure_guidance(log,'1306.T',self.expected,self.sessions),{'sklearn_missing':False,'last_observed':None})
+    def test_guidance_recovered_latest(self):
+        data,fail,log=acquire(MockYF(self.d),'1306.T',[],[],self.start,self.end,self.expected,self.sessions)
+        self.assertIn('1306.T',data)
+        self.assertIsNone(failure_guidance(log,'1306.T',self.expected,self.sessions)['last_observed'])
 
 if __name__=='__main__': unittest.main()

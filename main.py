@@ -1,230 +1,243 @@
-"""Single entry point for Streamlit: market → sectors → selected strategy."""
-from datetime import timedelta
-from pathlib import Path
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from io import BytesIO
+from pathlib import Path
+from urllib.parse import urljoin
 import zipfile
-import json
-import pandas as pd
+import re
 import numpy as np
+import pandas as pd
 import streamlit as st
 import yfinance as yf
+import requests
+from bs4 import BeautifulSoup
 import pandas_market_calendars as mcal
 import plotly.graph_objects as go
-import stage670 as old
-from price_data import acquire, individual
+from plotly.subplots import make_subplots
+from price_data import acquire, failure_guidance
+from scan import scan
 from copy_ui import consultation
-from unified_core import VERSION,STAGE,WAIT,BOX,overview,stock_row,COLS
+from engine import clean, analyze, indicators, backtest, market_state, aligned_return, weekly, WINDOWS
 
-from beginner710 import label, box_ranking, sample_breadth, read_prior, compare_frames
-
+VERSION='1.0.3'
 BASE=Path(__file__).parent
+JP_NAMES=['食品','エネルギー資源','建設・資材','素材・化学','医薬品','自動車・輸送機','鉄鋼・非鉄','機械','電機・精密','情報通信・サービスその他','電力・ガス','運輸・物流','商社・卸売','小売','銀行','金融（除く銀行）','不動産']
+JP={f'{1617+i}.T':n for i,n in enumerate(JP_NAMES)}
+US=dict(XLB='素材',XLC='通信サービス',XLE='エネルギー',XLF='金融',XLI='資本財',XLK='情報技術',XLP='生活必需品',XLRE='不動産',XLU='公益',XLV='ヘルスケア',XLY='一般消費財')
+JPX='https://www.jpx.co.jp/markets/statistics-equities/misc/01.html'
+JPX_FALLBACK='https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls'
 
-def csv_bytes(df):return df.to_csv(index=False).encode('utf-8-sig')
+@st.cache_data(ttl=3600,show_spinner=False)
+def jpx_list(upload=None):
+    if upload is None:
+        resp=requests.get(JPX,timeout=20); resp.raise_for_status()
+        soup=BeautifulSoup(resp.text,'html.parser')
+        links=[urljoin(JPX,a.get('href','')) for a in soup.select('a[href]') if re.search(r'data_j\.xlsx?(?:\?|$)',a.get('href',''),re.I)]
+        url=links[0] if links else JPX_FALLBACK
+        r=requests.get(url,timeout=30); r.raise_for_status(); upload=r.content
+    f=pd.read_excel(BytesIO(upload),dtype=str)
+    f=f[f['市場・商品区分'].str.contains('内国株',na=False)].copy()
+    f['ticker']=f['コード'].str.strip()+'.T'; f['name']=f['銘柄名']
+    # Match JPX published 17-sector names, not guessed numeric codes.
+    aliases={n.replace('・','').replace(' ','').replace('（','(').replace('）',')'):k for k,n in JP.items()}
+    def map_sector(n):
+        n=str(n).replace('・','').replace(' ','').replace('　','').replace('（','(').replace('）',')')
+        return aliases.get(n,'')
+    f['sector']=f['17業種区分'].map(map_sector)
+    f['size']=pd.to_numeric(f['規模コード'],errors='coerce').fillna(9999) if '規模コード' in f else 9999
+    if not f.sector.ne('').all():
+        # Rows with no assigned industry are ineligible; unknown industry labels must not be silently remapped.
+        unknown=f.loc[f.sector=='','17業種区分'].dropna().unique().tolist()
+        if any(str(x) not in ('-','－','その他') for x in unknown): raise ValueError(f'未対応業種名: {unknown}')
+    f=f[f.sector!=''].sort_values(['size','ticker'])
+    if f.empty: raise ValueError('JPX業種分類の読み取り失敗')
+    return f[['ticker','name','sector','size']].drop_duplicates('ticker'),str(f['日付'].iloc[0]) if '日付' in f else '不明'
 
-def saved_prices(payload, symbols=None):
-    # Only read named CSV members; never extract arbitrary ZIP paths.
-    result={}; members=None
-    with zipfile.ZipFile(BytesIO(payload)) as f:
-        for i in f.infolist():
-            if i.file_size>180_000_000:raise ValueError('ZIP内ファイルが大きすぎます')
-            if i.filename.startswith(('品質確認/市場業種_採用時/','品質確認/個別_採用時/')) and i.filename.endswith('.csv'):
-                t=Path(i.filename).stem
-                if symbols is None or t in symbols:
-                    z=pd.read_csv(f.open(i),index_col=0,parse_dates=True);result[t]=old.clean(z,t)
-        if '補助指標日足252日.csv' in f.namelist() and symbols:
-            for chunk in pd.read_csv(f.open('補助指標日足252日.csv'),chunksize=50000,dtype={'銘柄':str}):
-                chunk=chunk[chunk['銘柄'].isin(symbols)]
-                for t,g in chunk.groupby('銘柄'):
-                    z=old.clean(g.drop_duplicates('日付').set_index('日付'),t)
-                    if t not in result:result[t]=z
-                    else:result[t]=pd.concat([z,result[t]]).loc[lambda a:~a.index.duplicated(keep='last')].sort_index()
-        if '個別全銘柄.csv' in f.namelist():
-            q=pd.read_csv(f.open('個別全銘柄.csv'),dtype={'銘柄':str});members=q[['銘柄','名称','ETF']].rename(columns={'銘柄':'ticker','名称':'name','ETF':'sector'}).drop_duplicates('ticker')
-    return result,members
+def csv_bytes(x): return x.to_csv(index=False).encode('utf-8-sig')
 
-def format_report(m,sects,tab=None,notes='',button=2,next_step='03番で探索方針を確認'):
-    report=f'【統合 Stage & BOX v{VERSION}｜研究用・自動売買なし】\n操作: {label(button)}\n次の操作（参考）: {next_step}\n'+ '\n'.join(f'{k}: {v}' for k,v in m.items())+'\n'+notes+'\n【市場→業種】\n'+sects.round(3).to_csv(index=False)
-    if tab is not None:report+='\n【個別候補・監視】\n'+tab.round(3).to_csv(index=False)
-    return report+'\n相談：市場判定・業種の強さ・探索方針・警戒条件を確認してください。標準と補助を区別し、不足データも指摘してください。'
-
-def bundle(files):
+def zip_data(files):
     b=BytesIO()
-    with zipfile.ZipFile(b,'w',zipfile.ZIP_DEFLATED) as f:
-        for k,v in files.items():f.writestr(k,v)
+    with zipfile.ZipFile(b,'w',zipfile.ZIP_DEFLATED) as z:
+        for k,v in files.items(): z.writestr(k,v)
     return b.getvalue()
 
-st.set_page_config(page_title='Stage & BOX v7.1.0',layout='wide')
-st.title('Stage & BOX v7.1.0')
-st.caption('先人の理論を優先する統合研究版｜日米対応｜自動発注なし')
-st.caption('基本操作：01 → 02 → 03 → 必要時04 → 05 → 06・07。番号は機能に固定しています。')
-st.info('市場 → 全セクター → 探索方針 → 個別株の順に判断します。第3ステージの下限反発は標準戦略ではなく、任意の補助研究です。')
-region=st.radio('市場',['日本株','米国株'],horizontal=True); japan=region=='日本株'; sectors=old.JP if japan else old.US; bench='1306.T' if japan else 'SPY'
-zone='Asia/Tokyo' if japan else 'America/New_York'; now=pd.Timestamp.now(tz=zone); today=now.tz_localize(None).normalize()
-cal=mcal.get_calendar('JPX' if japan else 'NYSE')
-# Schedule includes future sessions to identify truly completed weeks.
-sc0=cal.schedule((today-pd.DateOffset(years=6)).date(),(today+pd.Timedelta(days=14)).date());sc0.index=pd.DatetimeIndex(sc0.index).tz_localize(None).normalize()
-if japan:
-    idx=sc0.index>=pd.Timestamp('2024-11-05');sc0.loc[idx,'market_close']=(sc0.index[idx]+pd.Timedelta(hours=15,minutes=30)).tz_localize(zone).tz_convert('UTC')
-closed=sc0.index[sc0.market_close+pd.Timedelta(minutes=20)<=now]; latest=closed[-1]
-asof=st.date_input('分析基準日（確定日足）',value=latest.date(),min_value=(latest-pd.DateOffset(years=2)).date(),max_value=latest.date(),key='date_'+region)
-day=closed[closed<=pd.Timestamp(asof)][-1];sc=sc0.loc[day-pd.DateOffset(years=3):day+pd.Timedelta(days=10)];sessions=sc.index
-st.caption(f'予定最新確定日：{day.date()}｜週足は取引所カレンダーに基づく確定週のみ。')
-source=st.radio('データ源',['ライブ株価取得','以前のv6.7.0分析結果ZIP（参考再検証）'],horizontal=False)
-upload=st.file_uploader('daily670分析結果ZIP',type=['zip']) if source.startswith('以前') else None
-payload=upload.getvalue() if upload else None
-import hashlib
-identity=(region,str(day.date()),source,hashlib.sha256(payload).hexdigest() if payload else '')
-if st.session_state.get('identity')!=identity:
-    for k in ['snapshot','stock_result','aux','identity']:st.session_state.pop(k,None)
-    st.session_state['identity']=identity
-st.subheader('1. 市場・全セクターを確認')
-if st.button(label(1),type='primary'):
-    st.session_state.pop('stock_result',None);st.session_state['aux']=False
+def chart(d,a):
+    ind=indicators(d); x=d.tail(90); ind=ind.reindex(x.index)
+    fig=make_subplots(rows=4,cols=1,shared_xaxes=True,row_heights=[.53,.15,.16,.16],vertical_spacing=.035,subplot_titles=['日足・ボックス','出来高','CMF20','OBV（累積）'])
+    fig.add_trace(go.Candlestick(x=x.index,open=x.Open,high=x.High,low=x.Low,close=x.Close,increasing_line_color='#d62828',decreasing_line_color='#16834b',name='株価'),row=1,col=1)
+    for n,color in [(20,'#d29c25'),(50,'#3478b9'),(200,'#7859a6')]: fig.add_trace(go.Scatter(x=x.index,y=d.Close.rolling(n).mean().reindex(x.index),name=f'{n}日線',line=dict(color=color,width=1)),row=1,col=1)
+    n=a['window']; idx=d.index[-n-1:]; offset=np.arange(-n,1)
+    for key,sl,col,label in [('lower','ls','#16834b','下限'),('upper','hs','#d62828','上限')]:
+        fig.add_trace(go.Scatter(x=idx,y=a[key]+a[sl]*offset,mode='lines',name=label,line=dict(color=col,dash='dash',width=2)),row=1,col=1)
+    for key,col in [('target','#d62828'),('stop','#777')]: fig.add_hline(y=a[key],line_dash='dot',line_color=col,row=1,col=1)
+    fig.add_trace(go.Bar(x=x.index,y=x.Volume,name='出来高',marker_color=np.where(x.Close>=x.Open,'#d62828','#16834b')),row=2,col=1)
+    fig.add_trace(go.Scatter(x=x.index,y=ind.CMF,name='CMF20'),row=3,col=1); fig.add_hline(y=0,row=3,col=1,line_dash='dot')
+    fig.add_trace(go.Scatter(x=x.index,y=ind.OBV,name='OBV'),row=4,col=1)
+    fig.update_layout(template='plotly_white',height=800,margin=dict(l=10,r=10,t=45,b=15),xaxis_rangeslider_visible=False,legend=dict(orientation='h'),hovermode='x unified')
+    for r in range(1,5): fig.update_xaxes(rangebreaks=[dict(bounds=['sat','mon'])],row=r,col=1)
+    return fig
+
+st.set_page_config(page_title='BOX & RS v1.0.3',layout='wide')
+st.title('BOX & RS v1.0.3')
+st.caption('強者押し目・ボックス売買総合研究版｜独立版｜自動発注なし')
+st.info('形が良い銘柄と、今すぐ反発条件が揃った銘柄は別です。上限接近・下限割れ・比較不足は明示します。')
+region=st.radio('市場',['日本株','米国株'],horizontal=True)
+japan=region=='日本株'; sectors=JP if japan else US; benchmark='1306.T' if japan else 'SPY'
+tz=ZoneInfo('Asia/Tokyo' if japan else 'America/New_York'); today=datetime.now(tz).date(); default=today-timedelta(days=1)
+asof=st.date_input('基準日（確定日足のみ・当日は除外）',default,max_value=default)
+cal=mcal.get_calendar('JPX' if japan else 'NYSE'); sessions=cal.valid_days(start_date=asof-timedelta(days=1100),end_date=asof+timedelta(days=10)).tz_localize(None).normalize(); expected=sessions[sessions<=pd.Timestamp(asof)][-1]
+st.caption(f'予定最新確定日：{expected.date()}　当日足は保守的に除外。')
+mode=st.radio('探索範囲',['登録銘柄（初回おすすめ）','ヤマト・吉野家の2銘柄（動作確認）','JPX自動取得・業種別探索','CSV銘柄一覧'] if japan else ['登録銘柄（初回おすすめ）','CSV銘柄一覧'],horizontal=False)
+base=pd.read_csv(BASE/('japan_watchlist.csv' if japan else 'us_watchlist.csv'))
+source='同梱の代表銘柄（全銘柄ではない）'
+if mode=='ヤマト・吉野家の2銘柄（動作確認）':
+    base=base[base.ticker.isin(['9064.T','9861.T'])]; source='動作確認用2銘柄（9064.T・9861.T）'
+elif mode=='JPX自動取得・業種別探索':
+    upl=st.file_uploader('自動取得に失敗した場合：JPX上場銘柄一覧 XLS/XLSX',type=['xls','xlsx'])
+    chosen=st.multiselect('探索する業種（初期値：全17業種）',list(sectors),default=list(sectors),format_func=lambda x:sectors[x])
+    limit=st.slider('1業種の探索上限（規模区分優先）',5,100,20,5)
     try:
-        if source.startswith('以前'):
-            if not payload:raise ValueError('保存したZIPを選んでください')
-            data,members=saved_prices(payload);fail={};diag=[]
-            data={t:d.loc[:day] for t,d in data.items() if t in [bench,*sectors]}
+        jpx,stamp=jpx_list(upl.getvalue() if upl else None); base=jpx[jpx.sector.isin(chosen)].groupby('sector',group_keys=False).head(limit)[['ticker','name','sector']]
+        # Include reference tickers explicitly only if selected sector; do not grant special ranking.
+        refs=pd.read_csv(BASE/'japan_watchlist.csv'); refs=refs[refs.ticker.isin(['9064.T','9861.T']) & refs.sector.isin(chosen)]
+        base=pd.concat([base,refs]).drop_duplicates('ticker'); source=f'JPX上場銘柄一覧 {stamp}・規模優先（参照2銘柄を追加）'
+    except Exception as e:
+        st.error(f'JPX取得失敗：{e}。ファイルをアップロードするか登録銘柄へ変更してください。'); st.stop()
+elif mode=='CSV銘柄一覧':
+    up=st.file_uploader('ticker,name,sector 列のCSV',type=['csv'])
+    st.download_button('CSV見本',csv_bytes(base),'watchlist_example.csv')
+    if up is None: st.stop()
+    try: base=pd.read_csv(up,dtype=str); base=base[['ticker','name','sector']]; source='ユーザー提供CSV（所属は自己確認）'
+    except Exception as e: st.error(str(e)); st.stop()
+base=base.dropna(subset=['ticker','sector']).copy(); base['ticker']=base.ticker.astype(str).str.strip().str.upper(); base['sector']=base.sector.astype(str).str.strip().str.upper()
+base=base[base.sector.isin(sectors)&base.ticker.str.match(r'^[A-Z0-9.\-]+$')].drop_duplicates('ticker')
+if base.empty: st.error('有効な銘柄がありません'); st.stop()
+with st.expander('詳細設定',expanded=False):
+    windows=tuple(st.multiselect('ボックス期間（営業日）',list(WINDOWS),default=list(WINDOWS)))
+    min_rr=st.slider('最低利益／損失比',1.,4.,2.,.25)
+    strict=st.checkbox('セクター自身も市場より強いことを必須にする',False)
+    liquidity=st.number_input('最低20日平均売買代金（円／ドル）',min_value=0,value=100000000 if japan else 1000000,step=1000000 if japan else 100000)
+    stock_retries=st.slider('取得失敗した個別株の再取得上限',0,20,8)
+    top=st.slider('ランキング表示数',20,100,20,10)
+    bt_start=st.date_input('バックテスト開始',max(asof-timedelta(days=45),asof-timedelta(days=365)),max_value=asof)
+    cost=st.number_input('片道コスト（bp）',0,200,10); hold=st.slider('最大保有営業日',3,20,10)
+individual_only=st.checkbox('個別取得モード（一括取得に失敗する場合）', value=mode=='ヤマト・吉野家の2銘柄（動作確認）')
+fetch_sectors=list(dict.fromkeys(base.sector)) if mode=='ヤマト・吉野家の2銘柄（動作確認）' else list(sectors)
+if not windows: st.warning('期間を1つ以上選択'); st.stop()
+st.write(f'候補元：{source}｜対象 {len(base)} 銘柄')
+st.caption('過去日付に現時点の構成銘柄を使う場合、生存者バイアスがあります。ETF実保有一覧ではありません。')
+key=(region,str(asof),mode,source,tuple(base.ticker),tuple(base.sector),windows,min_rr,strict,liquidity,stock_retries,individual_only)
+if st.button('市場・セクター・個別株を一括分析',type='primary'):
+    st.session_state.pop('result',None)
+    st.session_state.pop('bt',None)
+    st.session_state.pop('price_failure',None)
+    with st.spinner('価格取得・判定中'):
+        progress=st.empty()
+        data,fail,diagnostics=acquire(yf,benchmark,fetch_sectors,list(base.ticker),asof-timedelta(days=900),asof+timedelta(days=1),expected,sessions,stock_retries,progress.write,individual_only=individual_only)
+        progress.empty()
+        m=data.get(benchmark)
+        if m is None:
+            st.session_state['price_failure']=(key,diagnostics)
         else:
-            progress=st.empty(); data,fail,diag=acquire(yf,bench,list(sectors),[],(day-pd.DateOffset(years=3)).date(),(day+pd.Timedelta(days=1)).date(),day,sessions,progress=progress.write);progress.empty();members=None
-        st.session_state['snapshot']=(data,members,fail,diag)
-    except Exception as e:st.session_state['snapshot']=({},None,{'市場':str(e)},[])
-if 'snapshot' not in st.session_state:st.stop()
-data,members,fail,diag=st.session_state['snapshot']
-from unified_core import quality
-bad=[t for t in sectors if quality(data.get(t),sessions,day)]
-if bad and not payload and bench in data:
-    st.caption('品質不足業種：'+ '、'.join(bad)+'。再取得しても不足なら保留します。')
-    if st.button(label(13)):
-        data=data.copy();fail=fail.copy();diag=list(diag)
-        for t in bad[:6]:
-            d=individual(yf,t,(day-pd.DateOffset(years=3)).date(),(day+pd.Timedelta(days=1)).date(),day,sessions,diag)
-            if d is not None and not quality(d,sessions,day):data[t]=d;fail.pop(t,None)
-            else:fail[t]=quality(d,sessions,day) if d is not None else '個別再取得失敗'
-            if d is None and diag and any(x in str(diag[-1]).lower() for x in ('ratelimit','too many requests','429')):break
-        st.session_state['snapshot']=(data,members,fail,diag);st.session_state.pop('stock_result',None);st.session_state['aux']=False;st.rerun()
-try:m,sect,infos=overview(data,bench,sectors,sc,day,st.session_state.get('aux',False))
-except Exception as e:
-    m={'基準日':str(day.date()),'標準':WAIT,'現在の探索':WAIT,'理由':f'計算失敗: {e}'};sect=pd.DataFrame();infos={}
-m['データ源']=source
-if source.startswith('以前'):m['注意']='保存データ・独立照合なし・過去時点の参考。構成銘柄の生存者バイアスあり。'
-left,right=st.columns(2);left.metric('市場ステージ',m.get('ステージ','判定保留'));right.metric('標準戦略',m['標準'])
-st.write(m['理由'])
-checks=['週足第2条件','日足終値が30週線超','30週線20営業日前比上昇','日足警戒なし','市場日足急落なし','12週支持参考維持','業種取得率80%以上','標準適格業種あり','補助適格業種あり','補助30週線95%以上']
-st.write('初心者向け・市場の条件を一つずつ確認')
-st.dataframe(pd.DataFrame([{'条件':c,'状態':('成立' if m[c] else '未成立') if c in m else '判定不足'} for c in checks]),hide_index=True,use_container_width=True)
-st.dataframe(pd.DataFrame([m]).T.rename(columns={0:'値'}),use_container_width=True)
-if bench in infos:
-    x=infos[bench][0];st.line_chart(x[['Close','MA30']].tail(252))
-with st.expander('取得診断（取得失敗も相談できます）'):
-    st.write(fail);st.dataframe(pd.DataFrame(diag),hide_index=True);consultation(st,label(10),label(10)+'\n'+str(m)+'\n'+str(fail)+'\n'+pd.DataFrame(diag).to_csv(index=False))
-st.subheader('2. 全セクターの強さ')
-st.caption('63日RSを中心に表示。5/20日は短期、126/252日は長期。RSは市場との価格比率の変化。下落耐性は市場が1%以上下げた日における平均騰落差。')
-st.dataframe(sect.round(2),hide_index=True,use_container_width=True)
-if 'RS63' in sect:st.bar_chart(sect.set_index('業種')['RS63'])
-consultation(st,label(2),format_report(m,sect,notes=str(fail),button=2))
-st.caption('参考RSは短期の価格連続性のみ確認した値で、正式順位・適格業種には加えません。')
-if len(closed[closed<day]):
-    sb=sample_breadth(data,list(sectors),day,closed[closed<day][-1]);st.write('業種ETFの日次騰落（市場の広がりの参考・全上場銘柄ではない）');st.dataframe(pd.DataFrame([sb]),hide_index=True)
-prior_zip=st.file_uploader('任意：前回の分析結果ZIP（09番で保存したもの）',type=['zip'],key='compare710')
-prior=None; sector_change=pd.DataFrame(); stock_change=pd.DataFrame()
-if prior_zip:
-    try:
-        prior=read_prior(prior_zip.getvalue(),bench,day,source);prev,ps,pt=prior
-        st.caption(f'比較日：{prev.date()} → {day.date()}。前営業日以外の比較も可。版・探索母集団・ボックス再推定の差に注意。')
-        sector_change=compare_frames(sect,ps,'ETF',['RS5','RS20','RS63'],['業種','品質','ステージ']);st.write('業種RS・前回との差（ポイント）');st.dataframe(sector_change.round(3),hide_index=True)
-        if not sector_change.empty:consultation(st,label(12),label(12)+f'\n{prev.date()} → {day.date()}\n業種RS差（pt）\n'+sector_change.round(3).to_csv(index=False))
-    except Exception as e:st.warning(f'前回比較不可: {e}')
-st.subheader('3. 探索方針（標準を優先）')
-st.write('第1候補：底固めを監視／第2候補：強い業種・上昇銘柄の押し目と突破／第3候補：標準は静観／第4候補：静観。')
-if 'ステージ3' in m.get('ステージ',''):
-    if st.session_state.get('aux',False):
-        if st.button(label(11)):
-            st.session_state['aux']=False;st.session_state.pop('stock_result',None);st.rerun()
+            st.session_state['price_diagnostics']=diagnostics
+            table,details,scan_notes=scan(base,data,benchmark,windows,min_rr,sessions,strict,liquidity)
+            st.session_state['result']=(key,data,fail,table,details,scan_notes)
+if 'price_failure' in st.session_state and st.session_state['price_failure'][0]==key:
+    log=pd.DataFrame(st.session_state['price_failure'][1])
+    st.error(f'市場ETF {benchmark} の有効なデータが取得できません。RSを誤計算しないため分析を中止しました。')
+    st.write(f'予定最新確定日：{expected.date()}｜yfinance {yf.__version__}')
+    st.dataframe(log,hide_index=True,use_container_width=True)
+    consultation(st,'取得エラー相談用コピー',f'【BOX & RS {VERSION} 取得エラー相談】\n{region} / 期待日 {expected.date()} / yfinance {yf.__version__} / pandas {pd.__version__} / 個別取得 {individual_only}\n'+log.to_csv(index=False))
+    st.download_button('取得診断CSVを保存',csv_bytes(log),'price_diagnostics.csv',mime='text/csv')
+    advice=failure_guidance(st.session_state['price_failure'][1],benchmark,expected,sessions)
+    if advice['sklearn_missing']:
+        st.warning('株価修復用の scikit-learn が不足しています。v1.0.3 の requirements.txt を含め全ファイルを更新し、Streamlit の再構築・再起動を確認してください。')
+    if advice['last_observed']:
+        st.warning(f"予定日は {expected.date()} ですが、受信した最終日は {advice['last_observed']} です。配信遅延などの可能性があります。旧日の価格を最新として採用していません。")
+        st.info(f"最新日を再取得する場合は上の一括分析ボタンを押してください。過去日で研究する場合だけ、基準日を {advice['last_observed']} に手動変更して再分析してください（全銘柄を再検査します）。")
     else:
-        if st.button(label(4)):
-            st.session_state['aux']=True;st.session_state.pop('stock_result',None);st.rerun()
-    st.caption('任意の補助モードです。市場急落・支持崩壊・データ不足時は有効化しても静観。標準判定は上書きしません。')
-mode=m['現在の探索'];st.write('現在の探索：**'+mode+'**')
-consultation(st,label(3),format_report(m,sect,button=3,next_step='静観を維持。第3候補で任意研究の場合のみ04番。' if mode==WAIT else '05番で個別株を分析'))
-if mode==WAIT:
-    st.warning('新規候補を出しません。市場とセクターの監視、相談用コピー、データ保存のみ。')
-    st.download_button(label(9),bundle({'市場相談.txt':format_report(m,sect),'市場.csv':csv_bytes(pd.DataFrame([m])),'セクター.csv':csv_bytes(sect),'取得診断.csv':csv_bytes(pd.DataFrame(diag))}),f'stagebox710_{region}_{day.date()}.zip')
+        st.info('一時的な取得失敗なら上の一括分析ボタンを再度押してください。失敗データはキャッシュしていません。')
     st.stop()
-st.subheader('4. 選択された戦略で個別株を探索')
-col='標準業種条件' if mode==STAGE else '補助業種条件'; eligible=sect.loc[sect[col].eq(True),'ETF'].tolist()
-selected=st.multiselect('探索業種（条件成立業種から選択）',eligible,default=eligible,format_func=lambda t:sectors[t])
-base=pd.read_csv(BASE/('japan_watchlist.csv' if japan else 'us_watchlist.csv'),dtype=str)
-options=['登録銘柄','公式ETF保有一覧／日本はJPX代替あり','CSV銘柄一覧'] if not payload else ['保存ZIP内の銘柄','登録銘柄']
-universe=st.radio('探索範囲',options); custom=st.file_uploader('ticker,name,sector のCSV',type=['csv'],key='univ') if universe=='CSV銘柄一覧' else None
-limit=st.slider('1業種の最大探索数',5,50,20,5);top=st.slider('表示・相談コピー件数',20,100,20,10)
-runkey=(mode,tuple(selected),universe,limit,hashlib.sha256(custom.getvalue()).hexdigest() if custom else '')
-if st.button(label(5),type='primary'):
-    st.session_state.pop('stock_result',None)
-    notes=[]; errors=[]
-    try:
-        if universe.startswith('保存'):
-            if members is None:raise ValueError('ZIPに銘柄一覧がありません')
-            base=members;notes.append('保存時点の銘柄一覧。')
-        elif universe.startswith('公式'):
-            frames=[]
-            for t in selected:
-                try:
-                    r=old.members_for(region,t); a=r['members'].head(limit)[['銘柄','名称']].rename(columns={'銘柄':'ticker','名称':'name'});a['sector']=t;frames.append(a);notes.append(f'{t}: {r["source"]} / 一覧日 {r["day"]} / {r["note"]}')
-                except Exception as e:errors.append(f'{t}: {e}')
-            base=pd.concat(frames,ignore_index=True) if frames else base.iloc[:0]
-        elif universe=='CSV銘柄一覧':
-            if custom is None:raise ValueError('CSVを選択してください')
-            base=pd.read_csv(custom,dtype=str)[['ticker','name','sector']];notes.append('利用者指定所属・未照合')
-        else:notes.append('同梱代表銘柄。全上場銘柄ではありません。')
-        base=base.dropna(subset=['ticker','sector']).copy();base['ticker']=base.ticker.str.strip().str.upper();base['sector']=base.sector.str.strip().str.upper();base=base[base.sector.isin(selected)&base.ticker.str.fullmatch(r'[A-Z0-9.\-]+')];base=base.drop_duplicates('ticker').groupby('sector',group_keys=False).head(limit)
-        if base.empty:raise ValueError('対象銘柄なし')
-        if payload:stocks,_=saved_prices(payload,set(base.ticker)); sf={};sd=[]
-        else:
-            progress=st.empty(); stocks,sf,sd=acquire(yf,bench,[],list(base.ticker),(day-pd.DateOffset(years=3)).date(),(day+pd.Timedelta(days=1)).date(),day,sessions,progress=progress.write);progress.empty()
-            if bench not in stocks:raise ValueError('個別探索時に市場データ再取得失敗。市場分析から再実行してください。')
-            left=data[bench].Close.tail(20);right=stocks[bench].Close.reindex(left.index)
-            if right.isna().any() or ((right/left-1).abs()>0.0005).any():raise ValueError('市場データが初回取得と一致しません。市場分析から再実行してください。')
-        rows=[]; mapsec=sect.set_index('ETF').to_dict('index'); bar=st.progress(0.)
-        for i,r in enumerate(base.itertuples(index=False)):
-            try:rows.append(stock_row(r.ticker,r.name,r.sector,stocks.get(r.ticker),data[bench],data[r.sector],sc,day,mode,mapsec[r.sector]))
-            except Exception as e:rows.append({'銘柄':r.ticker,'名称':r.name,'ETF':r.sector,'標準候補':'なし','補助候補':'なし','品質':f'計算失敗: {e}'})
-            bar.progress((i+1)/len(base))
-        bar.empty();tab=pd.DataFrame(rows);c='標準候補' if mode==STAGE else '補助候補';tab['候補成立']=tab[c].ne('なし');sort=['候補成立']+(['反発段階'] if mode==BOX and '反発段階' in tab else [])+(['対市場RS63'] if '対市場RS63' in tab else []);tab=tab.sort_values(sort,ascending=False)
-        st.session_state['stock_result']=(runkey,tab,stocks,notes,errors+list(sf.items()),sd)
-    except Exception as e:st.session_state['stock_result']=(runkey,pd.DataFrame(),{},notes,errors+[str(e)],[])
-if 'stock_result' not in st.session_state or st.session_state['stock_result'][0]!=runkey:st.stop()
-_,tab,stocks,notes,errors,sd=st.session_state['stock_result']
-st.caption(f'探索元：{universe}｜計算行数 {len(tab)}｜候補成立 {int(tab["候補成立"].sum()) if "候補成立" in tab else 0}｜欠損や条件不足を候補にしません。')
-box_tab=box_ranking(tab)
-report=format_report(m,sect,tab.head(top),str(notes)+'\n'+str(errors),button=6,next_step='07番で反発状況を確認、08番で個別相談、09番で保存');consultation(st,label(6),report)
-if not tab.empty:
-    valid=tab[tab['候補成立']];st.write('研究条件成立');st.dataframe(valid.head(top).round(2),hide_index=True,use_container_width=True)
-    if valid.empty:st.info('条件成立銘柄なし。無理に候補を作りません。')
-    with st.expander('監視・除外を含む全銘柄',expanded=valid.empty):
-        st.dataframe(tab.round(2),hide_index=True,use_container_width=True)
-    st.subheader('ボックス下限・反発状況ランキング（研究専用）')
-    st.caption('4=反発確認候補、3=反発兆候、2=売り圧力減少候補、1=下限接近。0は中央・上限・警戒など。段階は買い条件ではありません。警戒・下降・判定不足を分離。')
-    if not box_tab.empty:
-        viewcols=['銘柄','名称','監視区分','反発段階','終値','下限','上限','下限距離%','位置%','利益損失比','CMF20','OBV20正規化%','RVOL20','標準候補','補助候補']
-        st.dataframe(box_tab[viewcols].head(top).round(3),hide_index=True,use_container_width=True)
-        consultation(st,label(7),format_report(m,sect,box_tab.head(top),str(notes)+'\nボックス監視順位（候補成立とは別）',button=7,next_step='08番で気になる銘柄を相談、または09番で保存'))
-    if len(closed[closed<day]):
-        breadth=sample_breadth(stocks,tab.銘柄.tolist(),day,closed[closed<day][-1]);st.write('探索対象の日次騰落（全市場の騰落数ではありません）');st.dataframe(pd.DataFrame([breadth]),hide_index=True)
-    if prior is not None:
-        prev,ps,pt=prior;stock_change=compare_frames(tab,pt,'銘柄',['反発段階','位置%','下限','上限','CMF20','OBV20正規化%'],['名称','反発状態','期間','ボックス形','算定基準日','品質'])
-        if not stock_change.empty:
-            st.write('個別株・前回の反発段階との比較');st.caption('ボックスは日次再推定。段階差は同じ固定ボックスでの進展を保証しません。');st.dataframe(stock_change.round(3),hide_index=True)
-            consultation(st,label(14),label(14)+f'\n{prev.date()} → {day.date()}\n個別反発段階比較・モデル変更に注意\n'+stock_change.head(top).round(3).to_csv(index=False))
-    st.write('個別株詳細');t=st.selectbox('銘柄',tab.銘柄.tolist());q=tab.loc[tab.銘柄.eq(t)].iloc[0];st.dataframe(q.to_frame('値'))
-    if t in stocks:
-        d=stocks[t].loc[:day].tail(120);fig=go.Figure(go.Candlestick(x=d.index,open=d.Open,high=d.High,low=d.Low,close=d.Close,increasing_line_color='#cf3030',decreasing_line_color='#16834b'))
-        for n,color in [(20,'#ba8c28'),(50,'#387ca7'),(200,'#8062a3')]:fig.add_scatter(x=d.index,y=stocks[t].loc[:day].Close.rolling(n).mean().reindex(d.index),name=f'{n}日線',line_color=color)
-        if q.get('ボックス成立')==True:
-            for v in ['下限','上限']:fig.add_hline(y=q[v],annotation_text=v+'（基準日参考）',line_dash='dash')
-        fig.update_layout(template='plotly_white',xaxis_rangeslider_visible=False,height=460);st.plotly_chart(fig,use_container_width=True)
-    consultation(st,label(8),format_report(m,sect,q.to_frame().T,button=8,next_step='06番・07番で比較、09番で保存'))
-else:st.error('分析銘柄なし。診断を確認してください。')
-with st.expander('取得・分析診断'):
-    st.write(notes);st.write(errors);st.dataframe(pd.DataFrame(sd))
-st.download_button(label(9),bundle({'相談文.txt':report,'市場.csv':csv_bytes(pd.DataFrame([m])),'セクター.csv':csv_bytes(sect),'全銘柄.csv':csv_bytes(tab),'ボックス反発ランキング.csv':csv_bytes(box_tab),'前回業種比較.csv':csv_bytes(sector_change),'前回個別比較.csv':csv_bytes(stock_change),'取得診断.csv':csv_bytes(pd.DataFrame(sd)),'診断.txt':str(notes)+'\n'+str(errors)}),f'stagebox710_{region}_{day.date()}.zip')
+if 'result' not in st.session_state or st.session_state['result'][0]!=key: st.stop()
+_,data,fail,table,details,scan_notes=st.session_state['result']; m=data[benchmark]
+with st.expander('株価取得診断（取得方法・失敗理由）'):
+    diag=pd.DataFrame(st.session_state.get('price_diagnostics',[]))
+    st.dataframe(diag,hide_index=True,use_container_width=True)
+    st.download_button('取得診断CSV',csv_bytes(diag),'price_diagnostics.csv')
+    consultation(st,'取得診断の相談用コピー',f'【BOX & RS {VERSION} 取得診断】\n{region}｜{expected.date()}｜yfinance {yf.__version__}\n'+diag.to_csv(index=False))
+st.header('1. 市場と全セクター')
+state=market_state(m,sessions); st.subheader(state)
+st.caption('週足の30週線などによる簡易分類。セリングクライマックスの確定・第1/3の厳密識別ではありません。')
+sectorrows=[]
+for t,n in sectors.items():
+    if t not in data or len(data[t])<64: sectorrows.append(dict(ETF=t,業種=n,状態='取得不足' if t in fetch_sectors else '動作確認モード・未要求')); continue
+    d=data[t]; r=d.Close.pct_change(); mr=m.Close.pct_change().reindex(d.index); mask=mr.tail(63)<=-.01
+    sectorrows.append(dict(ETF=t,業種=n,状態=market_state(d,sessions),RS5=aligned_return(d,m,5),RS20=aligned_return(d,m,20),RS63=aligned_return(d,m,63),下落耐性pt=(r.tail(63)[mask]-mr.tail(63)[mask]).mean()*100,市場下落日数=int(mask.sum())))
+sect=pd.DataFrame(sectorrows).sort_values('RS20',ascending=False) if any('RS20' in r for r in sectorrows) else pd.DataFrame(sectorrows)
+st.dataframe(sect.round(2),hide_index=True,use_container_width=True)
+consultation(st,'市場・業種の相談用コピー',f'BOX & RS {VERSION}｜{region}｜{expected.date()}｜{state}\n'+sect.to_csv(index=False))
+st.header('2. 初心者向け総合ランキング')
+counts=scan_notes['区分'].value_counts().to_dict()
+summary=f'要求 {len(base)} / 価格取得 {sum(t in data for t in base.ticker)} / 通常分析 {counts.get("通常分析",0)} / 参考分析 {counts.get("参考分析",0)} / 価格未取得 {counts.get("価格未取得",0)} / 形状計算不可 {counts.get("形状計算不可",0)}'
+st.write(summary)
+st.caption('形状点は勝率ではありません。参考分析は順位を付けず、売買研究条件も成立させません。')
+errors=pd.DataFrame(list(fail.items()),columns=['ticker','理由'])
+report=(f'【BOX & RS {VERSION} 分析診断相談】\n{region}｜基準日 {asof}｜予定確定日 {expected.date()}｜yfinance {yf.__version__}｜pandas {pd.__version__}\n{source}｜個別取得 {individual_only}｜期間 {windows}｜最低売買代金 {liquidity}\n{summary}\n【銘柄別診断】\n'+scan_notes.to_csv(index=False)+'\n【最終取得失敗】\n'+errors.to_csv(index=False))
+consultation(st,'分析診断の相談用コピー（エラー時も利用可能）',report)
+with st.expander('銘柄別の分析診断',expanded=table.empty): st.dataframe(scan_notes,hide_index=True,use_container_width=True)
+if table.empty:
+    st.error('ボックスを計算できる銘柄がありません。上の相談文をコピーしてください。')
+    st.info('価格未取得が多い場合は、2銘柄の動作確認モードと個別取得を試してください。形状計算不可は診断の理由をご確認ください。')
+    st.download_button('診断ZIP（分析できない場合も保存可能）',zip_data({'analysis_diagnostics.csv':csv_bytes(scan_notes),'price_diagnostics.csv':csv_bytes(diag),'failures.csv':csv_bytes(errors),'consultation.txt':report}),f'box_rs_diagnostics_{expected.date()}.zip',mime='application/zip')
+    st.stop()
+view=table[['rank','ticker','name','sector','analysis_class','status','signal','kind','window','close','lower','upper','position','width_pct','rs20','sector_rs20','rr','score']].copy()
+view.columns=['順位','コード','銘柄名','ETF','分析区分','現在の状況','研究条件成立','ボックス型','期間','終値','下限','上限','位置%','幅%','対市場RS20%','対業種RS20%','利益損失比','独自点']
+normal=view[view['分析区分']=='通常分析']; reference=view[view['分析区分']=='参考分析']
+if normal.empty: st.warning('通常ランキング対象なし。以下は比較不足・流動性不足の参考分析です。')
+else: st.dataframe(normal.head(top).round(2),hide_index=True,use_container_width=True)
+if not reference.empty:
+    st.subheader('参考分析（順位なし・売買研究条件未成立）')
+    st.dataframe(reference.head(top).round(2),hide_index=True,use_container_width=True)
+consultation(st,'ランキング相談用コピー（上位・参考）',f'BOX & RS {VERSION}｜{expected.date()}｜{source}\n{summary}\n【通常】\n'+normal.head(top).round(3).to_csv(index=False)+'\n【参考】\n'+reference.head(top).round(3).to_csv(index=False))
+st.header('3. 個別株の詳しい分析')
+t=st.selectbox('銘柄選択',table.ticker.tolist(),format_func=lambda t:f'{t} {table.loc[table.ticker==t,"name"].iloc[0]}'); a=table[table.ticker==t].iloc[0].to_dict(); d=data[t]
+st.subheader(f'{a["name"]}｜{a["status"]}')
+c1,c2=st.columns(2); c1.metric('現在の位置（0=下限、100=上限）',f'{a["position"]:.1f}%'); c2.metric('ボックス幅',f'{a["width_pct"]:.2f}%')
+c1.metric('支持線候補',f'{a["lower"]:,.2f}'); c2.metric('抵抗線候補',f'{a["upper"]:,.2f}')
+c1.metric('利益確保仮説',f'{a["target"]:,.2f}'); c2.metric('損切り仮説',f'{a["stop"]:,.2f}')
+st.write('研究条件成立' if a['signal'] else '研究条件未成立・監視のみ'); st.write(a['warning']); st.caption('決算・ニュース・実際の注文価格は未確認。調整株価と実際の取引価格の差に注意。')
+st.plotly_chart(chart(d,a),use_container_width=True)
+st.caption('配当・分割調整価格。上限下限は直前期間で固定した候補、当日足は判定のみ。OBV20は20日符号付き出来高／20日総出来高（%）で、従来版OBV変化率とは別指標。')
+rsfig=go.Figure()
+for ref,label in [(m,'対市場RS'),(data.get(a['sector']),'対業種RS')]:
+    if ref is None: continue
+    z=(d.Close/ref.Close.reindex(d.index)).tail(90).dropna()
+    if not z.empty: rsfig.add_trace(go.Scatter(x=z.index,y=z/z.iloc[0]*100,name=label))
+rsfig.update_layout(template='plotly_white',height=300,title='相対強さ（期間初=100）'); st.plotly_chart(rsfig,use_container_width=True)
+st.dataframe(pd.DataFrame(details[t]).drop(columns=['ls','hs']).round(3),hide_index=True,use_container_width=True)
+w=weekly(d,sessions); wfig=go.Figure(); wfig.add_trace(go.Candlestick(x=w.index[-65:],open=w.Open.tail(65),high=w.High.tail(65),low=w.Low.tail(65),close=w.Close.tail(65),increasing_line_color='red',decreasing_line_color='green',name='確定週足')); wfig.add_trace(go.Scatter(x=w.index[-65:],y=w.Close.rolling(30).mean().tail(65),name='30週線')); wfig.update_layout(template='plotly_white',height=330,xaxis_rangeslider_visible=False); st.plotly_chart(wfig,use_container_width=True)
+consultation(st,'個別株相談用コピー',f'【BOX & RS {VERSION} 個別相談】\n{region}｜{expected.date()}\n'+pd.Series(a).to_string()+'\n【期間別ボックス】\n'+pd.DataFrame(details[t]).round(4).to_csv(index=False))
+st.header('4. 週間バックテスト（選択銘柄）')
+st.caption('シグナル翌営業日始値、固定利確・損切り、同日両到達は損切り優先。個別銘柄・資金配分なし。決算回避、税、為替は未実装。')
+btkey=(key,t,str(bt_start),cost,hold)
+if not a['eligible']: st.warning('比較不足または流動性不足のため、売買検証は無効です。')
+if st.button('選択銘柄の過去売買を検証',disabled=not a['eligible']):
+    with st.spinner('過去の各日を順番に検証中'):
+        trades,openpos=backtest(d,m,data.get(a['sector']),bt_start,asof,windows,min_rr,cost,hold,sessions,strict)
+        st.session_state['bt']=(btkey,trades,openpos)
+trades=None; weekly_result=None
+if 'bt' in st.session_state and st.session_state['bt'][0]==btkey:
+    _,trades,openpos=st.session_state['bt']; st.write(f'決済済み {len(trades)} 件／未決済 {int(openpos is not None)} 件')
+    if not trades.empty:
+        ret=trades.return_pct; st.write(f'勝率 {(ret>0).mean():.1%}｜平均 {ret.mean():.2f}%｜連続全額再投資の仮定 {(np.prod(1+ret/100)-1)*100:.2f}%')
+        trades['week']=pd.to_datetime(trades.exit_date).dt.to_period('W-FRI').astype(str); weekly_result=trades.groupby('week').return_pct.agg(件数='size',平均損益率='mean',合計損益率='sum').reset_index(); st.dataframe(weekly_result.round(3)); st.dataframe(trades.round(3))
+    else: st.info('決済済み取引なし。条件を無理に緩めないでください。')
+    if openpos: st.write('未決済ポジション（確定利益に含めない）',openpos)
+    consultation(st,'週間バックテスト相談用コピー',f'【BOX & RS {VERSION} バックテスト】\n{t}｜{bt_start}〜{asof}｜片道 {cost}bp｜保有上限 {hold}日\n決済 {len(trades)}件｜未決済 {openpos}\n'+trades.to_csv(index=False))
+st.header('5. 全データ出力')
+errors=pd.DataFrame(list(fail.items()),columns=['ticker','理由']); st.dataframe(errors,hide_index=True)
+files={'analysis_diagnostics.csv':csv_bytes(scan_notes),'consultation.txt':report,'price_diagnostics.csv':csv_bytes(diag),'ranking.csv':csv_bytes(table),'sectors.csv':csv_bytes(sect),'failures.csv':csv_bytes(errors),'selected_box_windows.csv':csv_bytes(pd.DataFrame(details[t])),'summary.txt':f'BOX & RS {VERSION}\n{region} {expected.date()}\n{source}\n{state}\n{a["name"]}\n'+pd.Series(a).to_string()}
+if trades is not None: files['trades.csv']=csv_bytes(trades)
+if weekly_result is not None: files['weekly.csv']=csv_bytes(weekly_result)
+st.download_button('全結果ZIP（相談・保存用）',zip_data(files),f'box_rs_{region}_{expected.date()}.zip',mime='application/zip')
+st.download_button('ランキングCSV',csv_bytes(table),'ranking.csv',mime='text/csv')

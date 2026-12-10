@@ -1,0 +1,30 @@
+test_box (test_engine.Tests.test_box) ... ok
+test_clean (test_engine.Tests.test_clean) ... ok
+test_downtrend (test_engine.Tests.test_downtrend) ... ok
+test_full (test_engine.Tests.test_full) ... ok
+test_missing (test_engine.Tests.test_missing) ... ok
+test_week (test_engine.Tests.test_week) ... ok
+test_future_data_cut (test_price_data.PriceTests.test_future_data_cut) ... ok
+test_guidance_no_invented_date (test_price_data.PriceTests.test_guidance_no_invented_date) ... ok
+test_guidance_recovered_latest (test_price_data.PriceTests.test_guidance_recovered_latest) ... ok
+test_market_all_fail (test_price_data.PriceTests.test_market_all_fail) ... ok
+test_missing_day (test_price_data.PriceTests.test_missing_day) ... ok
+test_missing_sklearn_and_stale (test_price_data.PriceTests.test_missing_sklearn_and_stale) ... ok
+test_price_first_columns (test_price_data.PriceTests.test_price_first_columns) ... ok
+test_rate_limit (test_price_data.PriceTests.test_rate_limit) ... ok
+test_recovery (test_price_data.PriceTests.test_recovery) ... ok
+test_stale (test_price_data.PriceTests.test_stale) ... ok
+test_unknown_ticker (test_price_data.PriceTests.test_unknown_ticker) ... ok
+test_batch_fallback_priority (test_scan.ScanTests.test_batch_fallback_priority) ... ok
+test_copy_safely_escaped (test_scan.ScanTests.test_copy_safely_escaped) ... ok
+test_full_and_partial_separate (test_scan.ScanTests.test_full_and_partial_separate) ... ok
+test_individual_mode (test_scan.ScanTests.test_individual_mode) ... ok
+test_liquidity_keeps_reference (test_scan.ScanTests.test_liquidity_keeps_reference) ... ok
+test_missing_sector_keeps_shape (test_scan.ScanTests.test_missing_sector_keeps_shape) ... ok
+test_no_prices (test_scan.ScanTests.test_no_prices) ... ok
+test_shape_error_reported (test_scan.ScanTests.test_shape_error_reported) ... ok
+
+----------------------------------------------------------------------
+Ran 25 tests in 1.484s
+
+OK

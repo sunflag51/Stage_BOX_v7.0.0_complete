@@ -1,5 +1,6 @@
 """Price acquisition with explicit validation and bounded fallback. Inject yf for offline tests."""
 from datetime import timedelta
+import re
 import pandas as pd
 from engine import clean
 
@@ -51,6 +52,21 @@ def individual(yf,ticker,start,end,expected,sessions,log):
             # Avoid hammering an explicit provider rate limit.
             if 'ratelimit' in type(e).__name__.lower() or 'too many requests' in str(e).lower() or '429' in str(e): break
     return None
+
+
+
+def failure_guidance(log, ticker, expected, sessions):
+    """Report actionable evidence; never accept stale data as current."""
+    rows=[r for r in log if r.get('ticker')==ticker and r.get('結果')=='失敗']
+    messages=[str(r.get('詳細','')) for r in rows]
+    dependency=any('ModuleNotFoundError' in m and ('sklearn' in m or 'scikit-learn' in m) for m in messages)
+    dates=[]
+    for m in messages:
+        match=re.search(r'最新確定日不一致：期待 (\d{4}-\d{2}-\d{2}) / 取得 (\d{4}-\d{2}-\d{2})',m)
+        if match and match.group(1)==str(pd.Timestamp(expected).date()):
+            d=pd.Timestamp(match.group(2))
+            if d<expected and d in sessions: dates.append(d)
+    return {'sklearn_missing':dependency,'last_observed':max(dates).date().isoformat() if dates else None}
 
 
 def acquire(yf,benchmark,sectors,tickers,start,end,expected,sessions,stock_retries=8,progress=None,individual_only=False):
