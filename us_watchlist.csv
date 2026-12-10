@@ -1,0 +1,32 @@
+ticker,name,sector
+WMT,Walmart,XLP
+COST,Costco,XLP
+TGT,Target,XLP
+PG,Procter & Gamble,XLP
+KO,Coca-Cola,XLP
+PEP,PepsiCo,XLP
+GOOG,Alphabet,XLC
+META,Meta,XLC
+DIS,Disney,XLC
+T,AT&T,XLC
+AMZN,Amazon,XLY
+HD,Home Depot,XLY
+MCD,McDonald's,XLY
+NVDA,NVIDIA,XLK
+MSFT,Microsoft,XLK
+AAPL,Apple,XLK
+GE,GE Aerospace,XLI
+CAT,Caterpillar,XLI
+UNP,Union Pacific,XLI
+JPM,JPMorgan,XLF
+BAC,Bank of America,XLF
+XOM,Exxon Mobil,XLE
+CVX,Chevron,XLE
+LLY,Eli Lilly,XLV
+JNJ,Johnson & Johnson,XLV
+NEE,NextEra Energy,XLU
+DUK,Duke Energy,XLU
+PLD,Prologis,XLRE
+AMT,American Tower,XLRE
+LIN,Linde,XLB
+FCX,Freeport-McMoRan,XLB
